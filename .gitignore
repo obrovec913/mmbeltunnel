@@ -1,0 +1,27 @@
+# Build artifacts
+*.exe
+*.o
+*.obj
+*.a
+*.so
+*.dll
+*.out
+__pycache__/
+*.pyc
+
+# Runtime output
+*.log
+performance_comparison*.png
+stories/
+
+# Local secrets and private test keys
+.secrets/
+*.key
+*.p12
+*.pfx
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
