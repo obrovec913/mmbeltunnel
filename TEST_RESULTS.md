@@ -210,3 +210,81 @@ mmbeltunnel_handshakes_total{result="ok",version="TLSv1.2",cipher="DHE-PSK-BIGN-
   это отношения не имеет.
 - Все тесты выполнялись на реальных СУБД (PostgreSQL 16.3 и MySQL 9.0.1),
   ошибок handshake/relay не зафиксировано.
+
+## 10. eSIM / mTLS + пятифакторная аутентификация
+
+Дата: 2026-12-31. Платформа: Windows (x64), MSYS2 UCRT64 gcc, OpenSSL 3.3.1
+с BTLS-патчем + bee2evp, libconfig 1.7. Сборка `-O2 -Wall -Wextra -std=c11`
+без предупреждений.
+
+Стенд: автотест `tests/esim_test.py` (Python 3), тестовый PKI генерируется
+`tests/gen_esim_certs.py`: CA, rogue CA, серверный сертификат
+`CN=localhost` с SAN `DNS:localhost,IP:127.0.0.1`, клиентские сертификаты
+`device-001`, `device-002` (привязка по SHA-256 fingerprint),
+`device-unknown` (`CN=device-999`) и `rogue` (`CN=device-001`, подписан
+rogue CA). Проверяются пять факторов: сертификат устройства, HMAC-SHA256
+challenge (`mfa_key`), TOTP (RFC 6238), PIN (PBKDF2-HMAC-SHA256) и привязка
+`device_id` + `source_ips`. Результат: **34/34 PASS**.
+
+Позитивные сценарии:
+
+- **TLS 1.2, привязка по CN** (`server_name = "localhost"`): данные проходят,
+  сервер логирует `eSIM five-factor authentication passed: identity='dev-001'
+  (certificate, MFA key, TOTP, PIN, device/network binding)`; `/status`:
+  `auth_mode = "esim"`, `esim_auth_failures_total = 0`, счётчик identity
+  `dev-001.total >= 1`; в `/metrics` присутствует
+  `mmbeltunnel_esim_auth_failures_total 0`.
+- **TLS 1.3, привязка по CN** — handshake и relay успешны.
+- **TLS 1.3, привязка по SHA-256 fingerprint + IP SAN**: клиент проверяет
+  `server_name = "127.0.0.1"` по `IP:127.0.0.1`, сервер сопоставляет
+  fingerprint `device-002` и все пять факторов `dev-002`.
+- **TLS 1.2 в mux-режиме** — пятифакторная проверка выполняется внутри
+  `tls_handshake()` и для мультиплексированных сессий.
+- **Синоним `auth = "mtls"`** — работает наравне с `auth = "esim"`.
+
+Негативные сценарии:
+
+- **Неверный MFA-ключ**: сервер пишет `eSIM factor 2 (MFA key): identity
+  'dev-001' failed the challenge`, клиент — `server rejected multi-factor
+  authentication`; в `/status` `esim_auth_failures_total >= 1`,
+  `handshakes_fail_total >= 1`, в `/metrics`
+  `mmbeltunnel_esim_auth_failures_total >= 1`.
+- **Неверный TOTP-секрет**: `eSIM factor 3 (TOTP): identity 'dev-001' supplied
+  an invalid code`.
+- **Неверный PIN**: `eSIM factor 4 (PIN): identity 'dev-001' failed the
+  challenge`.
+- **Неверный `device_id`**: `eSIM factor 5 (device binding): identity
+  'dev-001' device_id mismatch`.
+- **Запрещённая source-сеть** (`source_ips = ("10.0.0.0/8")` при подключении с
+  `127.0.0.1`): `eSIM factor 5 (network): source IP '127.0.0.1' is not allowed
+  for identity 'dev-001'`, клиент не получает challenge.
+- **Сертификат не привязан к identity** (`device-unknown`): сервер пишет
+  `is not bound to any configured identity`.
+- **Сертификат от rogue CA**: сервер — `certificate verify failed` /
+  `tlsv1 alert unknown ca`, клиент — `unknown ca`.
+- **Серверный сертификат от недоверенного CA**: клиент отклоняет цепочку
+  (`self-signed certificate in certificate chain`, `certificate verify failed`).
+- **`verify_peer = false` в eSIM**: игнорируется (принудительно включён),
+  handshake с недоверенным сервером отклоняется.
+- **Неверное имя сервера**: `hostname mismatch`.
+- **Клиент без сертификата** (legacy `auth = "cert"`): сервер отклоняет
+  handshake из-за `SSL_VERIFY_FAIL_IF_NO_PEER_CERT`.
+
+Регрессии и валидация:
+
+- PSK (TLS 1.2, прямой relay) и legacy `auth = "cert"` (`verify_peer = false`)
+  продолжают работать.
+- Валидация конфигурации (16 проверок, процесс завершается с ошибкой):
+  eSIM-сервер без `ca_file`; eSIM-клиент без `mfa_key`, `totp_secret`,
+  `user_pin`, `device_id`; identity без `cert_cn`/`cert_fingerprint`,
+  `totp_secret`, `pin_hash`, `source_ips` или с некорректным `pin_hash` /
+  `source_ips`; некорректный fingerprint; дублирующаяся привязка сертификата;
+  дублирующийся `device_id`; PSK-наборы `ciphers` в eSIM-режиме; неизвестный
+  `auth`.
+- Дополнительные проверки: hot-reload `totp_secret` у identity (изменение
+  применяется без рестарта: новый handshake отклоняется с `factor 3 (TOTP)`,
+  после восстановления конфига проходит), reload клиентского `user_pin`
+  выдаёт предупреждение о необходимости рестарта и не меняет поведение до
+  перезапуска; ручной прогон `tests/configs/server_esim.ini` +
+  `client_esim.ini` (HTTP-запрос через туннель, `/status` показывает
+  `auth_mode = "esim"`, учёт identity `dev-001`).

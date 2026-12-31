@@ -7,6 +7,19 @@ typedef struct
     char name[128];
     unsigned char psk[64];
     size_t psk_len;
+    unsigned char mfa_key[64];
+    size_t mfa_key_len;
+    unsigned char totp_key[64];
+    size_t totp_key_len;
+    int pin_iterations;
+    unsigned char pin_salt[32];
+    size_t pin_salt_len;
+    unsigned char pin_key[32];
+    char device_id[128];
+    char source_ips[MAX_ACL_RULES][80];
+    int source_ip_count;
+    char cert_cn[256];
+    char cert_fingerprint[65];
     char allow[MAX_ACL_RULES][160];
     int allow_count;
     char target_host[256];
@@ -65,6 +78,7 @@ static void auth_apply_config(const AppConfig *c)
     g_auth_identity_count = c->identity_count;
     if (g_auth_identity_count > MAX_IDENTITIES)
         g_auth_identity_count = MAX_IDENTITIES;
+    OPENSSL_cleanse(g_auth_identities, sizeof(g_auth_identities));
     memset(g_auth_identities, 0, sizeof(g_auth_identities));
     memset(g_identity_runtime, 0, sizeof(g_identity_runtime));
     g_identity_runtime_count = g_auth_identity_count;
@@ -75,6 +89,20 @@ static void auth_apply_config(const AppConfig *c)
         copy_string(dst->name, sizeof(dst->name), src->name);
         memcpy(dst->psk, src->psk, sizeof(dst->psk));
         dst->psk_len = src->psk_len;
+        memcpy(dst->mfa_key, src->mfa_key, sizeof(dst->mfa_key));
+        dst->mfa_key_len = src->mfa_key_len;
+        memcpy(dst->totp_key, src->totp_key, sizeof(dst->totp_key));
+        dst->totp_key_len = src->totp_key_len;
+        dst->pin_iterations = src->pin_iterations;
+        memcpy(dst->pin_salt, src->pin_salt, sizeof(dst->pin_salt));
+        dst->pin_salt_len = src->pin_salt_len;
+        memcpy(dst->pin_key, src->pin_key, sizeof(dst->pin_key));
+        copy_string(dst->device_id, sizeof(dst->device_id), src->device_id);
+        dst->source_ip_count = src->source_ip_count;
+        memcpy(dst->source_ips, src->source_ips, sizeof(dst->source_ips));
+        copy_string(dst->cert_cn, sizeof(dst->cert_cn), src->cert_cn);
+        copy_string(dst->cert_fingerprint, sizeof(dst->cert_fingerprint),
+                    src->cert_fingerprint);
         dst->allow_count = src->allow_count;
         memcpy(dst->allow, src->allow, sizeof(dst->allow));
         copy_string(dst->target_host, sizeof(dst->target_host), src->target_host);
@@ -141,6 +169,63 @@ static int auth_client_snapshot(IdentitySnapshot *out)
     return ok;
 }
 
+/*
+ * Match a verified client certificate (subject CN and SHA-256 fingerprint)
+ * against the configured identities.  An identity may specify cert_cn,
+ * cert_fingerprint or both; all specified fields must match.
+ * Returns 1 on a unique match, 0 on no match, -1 on an ambiguous match.
+ */
+static int auth_match_cert_identity(const char *cn, const char *fingerprint,
+                                    char *out_name, size_t out_size)
+{
+    int i;
+    int matches = 0;
+    char chosen[128] = "";
+
+    if (out_name != NULL && out_size > 0)
+        out_name[0] = '\0';
+    mmb_mutex_lock(&g_auth_lock);
+    for (i = 0; i < g_auth_identity_count; ++i)
+    {
+        IdentitySnapshot *id = &g_auth_identities[i];
+        int ok = 1;
+        if (id->cert_cn[0] == '\0' && id->cert_fingerprint[0] == '\0')
+            continue;
+        if (id->cert_cn[0] != '\0' &&
+            strcmp(id->cert_cn, cn != NULL ? cn : "") != 0)
+            ok = 0;
+        if (id->cert_fingerprint[0] != '\0' &&
+            strcmp(id->cert_fingerprint, fingerprint != NULL ? fingerprint : "") != 0)
+            ok = 0;
+        if (ok)
+        {
+            ++matches;
+            if (matches == 1)
+                copy_string(chosen, sizeof(chosen), id->name);
+        }
+    }
+    mmb_mutex_unlock(&g_auth_lock);
+    if (matches == 1)
+    {
+        if (out_name != NULL && out_size > 0)
+            copy_string(out_name, out_size, chosen);
+        return 1;
+    }
+    return matches > 1 ? -1 : 0;
+}
+
+static int auth_source_ip_allowed(const IdentitySnapshot *id, const char *ip_text)
+{
+    int i;
+
+    if (id == NULL || ip_text == NULL || *ip_text == '\0')
+        return 0;
+    for (i = 0; i < id->source_ip_count; ++i)
+        if (ip_cidr_match(id->source_ips[i], ip_text))
+            return 1;
+    return 0;
+}
+
 static int auth_identity_acquire(const char *name)
 {
     int i;
@@ -192,14 +277,18 @@ static void auth_identity_acl_denied(const char *name)
 static void ssl_set_identity(SSL *ssl, const char *identity)
 {
     char *copy;
+    char *old;
     if (ssl == NULL || g_identity_ex_index < 0 || identity == NULL)
         return;
     copy = (char *)malloc(strlen(identity) + 1);
     if (copy == NULL)
         return;
     strcpy(copy, identity);
+    old = (char *)SSL_get_ex_data(ssl, g_identity_ex_index);
     if (SSL_set_ex_data(ssl, g_identity_ex_index, copy) != 1)
         free(copy);
+    else if (old != NULL)
+        free(old);
 }
 
 static const char *ssl_get_identity(SSL *ssl)
@@ -370,6 +459,7 @@ static mmb_atomic64 g_bytes_plain_to_tls = 0;
 static mmb_atomic64 g_bytes_tls_to_plain = 0;
 static mmb_atomic64 g_handshake_ok_total = 0;
 static mmb_atomic64 g_handshake_fail_total = 0;
+static mmb_atomic64 g_esim_auth_failures = 0;
 static mmb_atomic64 g_mux_sessions_active = 0;
 static mmb_atomic64 g_mux_streams_active = 0;
 static mmb_atomic64 g_mux_streams_total = 0;
@@ -385,6 +475,11 @@ static mmb_atomic64 g_mux_jitter_ms_total = 0;
 static void metrics_init_locked(void)
 {
     mmb_mutex_init(&g_metrics_lock);
+}
+
+static void metrics_esim_auth_failure(void)
+{
+    atomic64_add(&g_esim_auth_failures, 1);
 }
 
 static void metrics_handshake(int ok, const char *version, const char *cipher,
@@ -578,6 +673,11 @@ static void metrics_write_prometheus(StrBuf *sb)
                    g_handshake_ms_sum, g_handshake_count);
     }
     sb_appendf(sb,
+               "# HELP mmbeltunnel_esim_auth_failures_total eSIM/mTLS certificate authentication failures\n"
+               "# TYPE mmbeltunnel_esim_auth_failures_total counter\n"
+               "mmbeltunnel_esim_auth_failures_total %lld\n",
+               atomic64_get(&g_esim_auth_failures));
+    sb_appendf(sb,
                "# HELP mmbeltunnel_reload_total Configuration reload attempts\n"
                "# TYPE mmbeltunnel_reload_total counter\n"
                "mmbeltunnel_reload_total{result=\"ok\"} %llu\n"
@@ -625,7 +725,7 @@ static void metrics_write_prometheus(StrBuf *sb)
                atomic64_get(&g_mux_jitter_ms_total));
 
     sb_appendf(sb,
-               "# HELP mmbeltunnel_identity_active Active connections per PSK identity\n"
+               "# HELP mmbeltunnel_identity_active Active connections per identity\n"
                "# TYPE mmbeltunnel_identity_active gauge\n");
     mmb_mutex_lock(&g_auth_lock);
     for (i = 0; i < g_identity_runtime_count; ++i)

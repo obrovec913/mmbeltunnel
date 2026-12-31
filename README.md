@@ -34,6 +34,13 @@ SSH и т.п.) через канал, защищённый белорусски�
   `allow_any`, фиксированная цель `target`, лимит соединений
   `max_connections`. Проверка целей по `host:port` с шаблонами `*`/`?` и
   CIDR-подсетями.
+- **eSIM-подобная пятифакторная аутентификация** — режим `auth = "esim"`
+  (`mtls`): обе стороны проверяют сертификаты BIGN по CA, сертификат
+  клиентского устройства привязывается к identity (`cert_cn` и/или
+  `cert_fingerprint`), после чего внутри защищённого канала проверяются
+  ещё четыре фактора: HMAC-SHA256 challenge по `mfa_key`, TOTP
+  (`totp_secret`), PIN через PBKDF2-HMAC-SHA256 (`pin_hash`/`user_pin`) и
+  привязка к устройству/сети (`device_id` + `source_ips`).
 - **SOCKS5** — локальный SOCKS5-прокси на клиенте (`client.socks5 = true`)
   и динамический выбор цели на сервере (`server.socks5 = true`) с проверкой
   ACL. В обычном режиме используется преамбула `MMB1` + спецификация цели,
@@ -50,18 +57,22 @@ SSH и т.п.) через канал, защищённый белорусски�
 
 ## Поддерживаемые наборы
 
-TLS 1.2 (PSK/DHE-PSK):
+TLS 1.2 (PSK/DHE-PSK либо сертификаты BIGN):
 
 - `DHE-PSK-BIGN-WITH-BELT-CTR-MAC-HBELT`
 - `DHE-PSK-BIGN-WITH-BELT-DWP-HBELT`
 - `DHT-PSK-BIGN-WITH-BELT-CTR-MAC-HBELT` / `...-DWP-...`
+- `DHE-BIGN-WITH-BELT-CTR-MAC-HBELT` (TLS 1.2 с сертификатами)
+- `DHE-BIGN-WITH-BELT-DWP-HBELT` (TLS 1.2 с сертификатами)
 
 TLS 1.3:
 
 - `TLS_BELT_CHE256_BELT_HASH`
 - `TLS_BASH_PRG_AE2561_BASH256`
 
-Аутентификация — PSK (по умолчанию) либо сертификаты BIGN (`auth = "cert"`).
+Аутентификация — PSK (по умолчанию), сертификаты BIGN (`auth = "cert"`)
+либо взаимные сертификаты с многофакторной аутентификацией
+(`auth = "esim"`, он же `mtls`).
 
 ## Сборка
 
@@ -228,6 +239,133 @@ client: {
 ошибки. В mux-режиме при отказе сервера по ACL инкрементируется
 `mmbeltunnel_socks5_denied_total`.
 
+### eSIM / mTLS + пятифакторная аутентификация
+
+Режим `auth = "esim"` (синонимы `mtls`, `esim-mtls`, `mutual`) реализует
+пятифакторную аутентификацию по образцу eUICC ↔ SM-DP+: устройство
+предъявляет уникальный сертификат, сервер проверяет его по CA и привязывает
+к identity, после чего внутри защищённого BTLS-канала стороны проверяют
+ещё четыре фактора (MFA-ключ, TOTP, PIN, устройство/сеть). Клиент также
+проверяет сертификат сервера по CA и имени хоста.
+
+```ini
+server: {
+    bind_address = "0.0.0.0";
+    encrypted_port = 12446;
+    ip_address = "127.0.0.1";
+    unencrypted_port = 5432;
+
+    auth = "esim";
+    certificate = "/opt/mmbeltunnel/keys/server.pem";
+    private_key = "/opt/mmbeltunnel/keys/server.key";
+    ca_file = "/opt/mmbeltunnel/keys/ca.pem";     # CA клиентских сертификатов
+    ciphers = "DHE-BIGN-WITH-BELT-CTR-MAC-HBELT:DHE-BIGN-WITH-BELT-DWP-HBELT";
+
+    identities = (
+        {
+            name = "dev-001";
+            cert_cn = "device-001";                # фактор 1: CN сертификата клиента
+            # cert_fingerprint = "SHA256:...";     # и/или SHA-256 сертификата
+            mfa_key = "hex:00112233445566778899aabbccddeeff";  # фактор 2
+            totp_secret = "hex:0102030405060708090a0b0c0d0e0f10";  # фактор 3
+            pin_hash = "pbkdf2-sha256$100000$<salt_hex>$<hash_hex>";  # фактор 4
+            device_id = "ESIM-DEV-001";            # фактор 5: привязка к устройству
+            source_ips = ("127.0.0.1/32", "::1/128");  # фактор 5: сеть клиента
+            allow = ("127.0.0.1:5432");
+        }
+    );
+};
+
+client: {
+    bind_address = "127.0.0.1";
+    server_ip = "127.0.0.1";
+    server_encrypted_port = 12446;
+    server_unencrypted_port = 15432;
+
+    auth = "esim";
+    certificate = "/opt/mmbeltunnel/keys/device-001.pem";
+    private_key = "/opt/mmbeltunnel/keys/device-001.key";
+    ca_file = "/opt/mmbeltunnel/keys/ca.pem";     # CA сертификата сервера
+    server_name = "localhost";                     # имя или IP из SAN сервера
+    verify_hostname = true;                        # по умолчанию true для esim
+    mfa_key = "hex:00112233445566778899aabbccddeeff";
+    totp_secret = "hex:0102030405060708090a0b0c0d0e0f10";
+    user_pin = "device-pin";                       # PIN в открытом виде только у клиента
+    device_id = "ESIM-DEV-001";
+    ciphers = "DHE-BIGN-WITH-BELT-CTR-MAC-HBELT:DHE-BIGN-WITH-BELT-DWP-HBELT";
+};
+```
+
+Пять факторов:
+
+1. **Сертификат устройства (mTLS)** — сервер и клиент обязаны указать
+   `certificate`, `private_key` и `ca_file`; используются только
+   certificate-наборы (`DHE-BIGN-WITH-BELT-*`, без PSK). При пустом `ciphers`
+   набор подставляется автоматически. `verify_peer` в режиме eSIM
+   принудительно включён; на сервере требуется клиентский сертификат
+   (`SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT`).
+   Каждая запись `server.identities` должна иметь `cert_cn` (синоним
+   `certificate_cn`) и/или `cert_fingerprint` (синонимы
+   `certificate_fingerprint`, `cert_sha256`, `fingerprint`). Fingerprint —
+   SHA-256 сертификата в hex (64 символа; допускаются `:`, верхний регистр и
+   префикс `SHA256:`), нормализуется в нижний регистр. Если заданы оба поля,
+   должны совпасть оба. Одинаковые привязки у разных identity запрещены;
+   сертификат должен соответствовать ровно одной identity.
+2. **MFA-ключ** — `mfa_key` (синоним `mfa_secret`) задаётся у каждой identity
+   на сервере и у клиента. Формат секрета тот же, что у PSK: `hex:...` —
+   hex-байты; строка из ≥32 чётных hex-символов тоже считается hex; иначе
+   берётся SHA-256 от строки. Сервер шлёт 32-байтный nonce (`RAND_bytes`),
+   клиент отвечает `HMAC-SHA256(mfa_key, "mmbeltunnel-esim-mfa-v2" || nonce)`.
+3. **TOTP (RFC 6238)** — `totp_secret` (синоним `totp_key`), HMAC-SHA256,
+   период 30 с, 6 цифр, допускается расхождение часов ±1 шаг (±30 с).
+   Секрет задаётся у identity на сервере и у клиента.
+4. **PIN/пароль** — сервер хранит только `pin_hash`
+   (`pbkdf2-sha256$<iterations>$<salt_hex>$<hash_hex>`, iterations
+   1000…10000000, salt 8…32 байта, hash 32 байта; синоним `password_hash`),
+   клиент — `user_pin` (синоним `pin`). Сервер передаёт salt и iterations в
+   challenge, клиент вычисляет PBKDF2-HMAC-SHA256 и доказывает знание PIN
+   через `HMAC-SHA256(derived_key, "mmbeltunnel-esim-pin-v2" || nonce)`.
+5. **Устройство и сеть** — `device_id` (у identity и у клиента) должен
+   совпасть, а IP-адрес клиента — попасть в один из CIDR-списков
+   `source_ips` (IPv4/IPv6, например `"10.0.0.0/8"`, `"127.0.0.1/32"`).
+   Дубли `device_id` и привязок сертификата у разных identity запрещены.
+
+Протокол и детали:
+
+- **Протокол**: после TLS handshake сервер отправляет `MMFA` + версию `2` +
+  32-байтный nonce + iterations (4 байта BE) + длину salt + salt; клиент
+  отвечает MAC фактора 2 (32 байта), код TOTP (4 байта BE), MAC фактора 4
+  (32 байта), длину и строку `device_id`; сервер проверяет все факторы
+  (`CRYPTO_memcmp` для секретов/PIN/device_id) и возвращает байт статуса
+  (`0` — успех, `1` — отказ). Проверка выполняется внутри `tls_handshake()`,
+  поэтому действует и для обычных, и для mux-соединений.
+- **Проверка имени сервера**: клиент проверяет сертификат сервера по
+  `client.server_name`, а если оно не задано — по `client.server_ip`. Для
+  IP-литерала проверяется IP SAN, для DNS-имени — DNS SAN и SNI.
+  `verify_hostname = false` отключает проверку имени (по умолчанию в eSIM
+  включена; для legacy `auth = "cert"` по умолчанию выключена).
+- **Диагностика**: в `/status` добавлены поля `auth_mode` и
+  `esim_auth_failures_total`; в Prometheus — счётчик
+  `mmbeltunnel_esim_auth_failures_total`. Отказ любого из пяти факторов
+  также увеличивает `handshakes_total{result="fail"}`; в логе сервера
+  указывается, какой фактор не пройден.
+- **Hot-reload**: изменения `identities` (включая `cert_cn`,
+  `cert_fingerprint`, `mfa_key`, `totp_secret`, `pin_hash`, `device_id`,
+  `source_ips`, ACL) применяются без рестарта. Изменения `auth`,
+  `certificate`, `private_key`, `ca_file`, `server_name`,
+  `verify_peer`, `verify_hostname` и клиентских `mfa_key`/`mfa_secret`,
+  `totp_secret`/`totp_key`, `user_pin`/`pin`, `device_id` требуют рестарта
+  (в лог пишется предупреждение).
+
+Тестовый PKI и готовые конфиги для проверки:
+
+```bash
+python tests/gen_esim_certs.py            # CA, server, device-001/002, rogue
+python tests/esim_test.py --exe ./mmbeltunnel.exe
+# или вручную:
+# tests/configs/server_esim.ini + tests/configs/client_esim.ini
+```
+
 ### Мультиплексор и трафик-шейпинг
 
 ```ini
@@ -285,12 +423,16 @@ admin: {
 | `GET /status` | JSON: режим, версия, соединения, handshakes, mux, identities |
 | `POST /reload`, `POST /config/reload` | перечитать `config.ini`; `200 reloaded` или `500` |
 
-Hot-reload обновляет: `identities` (PSK/ACL/лимиты), `socks5`,
-`client.target*`, `multiplex` и все `mux_*`, `padding*`, `cover_*`,
-`jitter_ms`, `packet_delay_ms`, `connect_timeout_s`, `log_file`, legacy PSK.
+Hot-reload обновляет: `identities` (PSK/cert-привязки/MFA-ключи/TOTP/PIN/
+`device_id`/`source_ips`/ACL/лимиты), `socks5`, `client.target*`, `multiplex`
+и все `mux_*`, `padding*`, `cover_*`, `jitter_ms`, `packet_delay_ms`,
+`connect_timeout_s`, `log_file`, legacy PSK.
 Изменения `bind_address`, портов, `remote_host`, TLS-версии/наборов/групп,
-режима PSK/cert и `admin.listen` применяются только после рестарта (в лог
-пишется предупреждение). Счётчики identities по имени сохраняются.
+режима аутентификации (`psk`/`cert`/`esim`), сертификатов/ключей/CA,
+`server_name`, `verify_peer`/`verify_hostname`, клиентских `mfa_secret`,
+`totp_secret`, `user_pin`, `device_id` и `admin.listen` применяются только
+после рестарта (в лог пишется предупреждение). Счётчики identities по имени
+сохраняются.
 На Unix `SIGHUP` также запускает reload.
 
 Метрики (`mmbeltunnel_*`):
@@ -299,6 +441,9 @@ Hot-reload обновляет: `identities` (PSK/ACL/лимиты), `socks5`,
   `bytes_tls_to_plain_total`;
 - `handshakes_total{result,version,cipher}`, гистограмма
   `handshake_duration_ms` (бакеты 100…10000 мс);
+- `esim_auth_failures_total` — отказы сертификатной привязки и любого из
+  пяти факторов в режиме eSIM (`auth_mode: "esim"` и
+  `esim_auth_failures_total` также в `/status`);
 - `reload_total{result="ok|fail"}`, `admin_requests_total`;
 - `socks5_requests_total`, `socks5_denied_total`;
 - `mux_sessions_active`, `mux_streams_active`, `mux_streams_total`,
@@ -356,7 +501,13 @@ curl -X POST http://127.0.0.1:19090/reload
 финального регресса: HTTP-эхо (`/hello`, `/slow`, `/big`, `/bigsha`,
 `POST /echo`), стресс-тест mux через SOCKS5, параллельные запросы со снимком
 метрик, контрольный SQL для PostgreSQL, а также конфиги для PG/MySQL,
-TLS 1.2 в mux, пула сессий, лимитов, ACL/`pinned` и hot-reload.
+TLS 1.2 в mux, пула сессий, лимитов, ACL/`pinned` и hot-reload. Для режима
+eSIM/MFA добавлены `tests/gen_esim_certs.py` (генерация тестового PKI и
+демонстрационных пятифакторных параметров), `tests/esim_test.py` (34
+сценария: TLS 1.2/1.3, CN/fingerprint-привязка, mux, отказы CA/MFA/TOTP/PIN/
+`device_id`/source-сети/hostname, регрессии PSK и `auth="cert"`, валидация
+конфигурации) и конфиги `tests/configs/server_esim.ini`,
+`tests/configs/client_esim.ini`.
 
 ## Замечания по реализации
 

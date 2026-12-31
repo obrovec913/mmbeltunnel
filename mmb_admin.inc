@@ -34,8 +34,18 @@ static int apply_reload_config(void)
         strcmp(tmp.ciphers, g_cfg.ciphers) != 0 ||
         strcmp(tmp.ciphersuites, g_cfg.ciphersuites) != 0 ||
         strcmp(tmp.groups, g_cfg.groups) != 0 ||
-        strcmp(tmp.admin_listen, g_cfg.admin_listen) != 0 ||
-        tmp.use_psk != g_cfg.use_psk)
+        strcmp(tmp.cert_file, g_cfg.cert_file) != 0 ||
+        strcmp(tmp.key_file, g_cfg.key_file) != 0 ||
+        strcmp(tmp.ca_file, g_cfg.ca_file) != 0 ||
+        strcmp(tmp.server_name, g_cfg.server_name) != 0 ||
+        strcmp(tmp.mfa_secret, g_cfg.mfa_secret) != 0 ||
+        strcmp(tmp.totp_secret, g_cfg.totp_secret) != 0 ||
+        strcmp(tmp.user_pin, g_cfg.user_pin) != 0 ||
+        strcmp(tmp.device_id, g_cfg.device_id) != 0 ||
+        tmp.verify_peer != g_cfg.verify_peer ||
+        tmp.verify_hostname != g_cfg.verify_hostname ||
+        tmp.auth_mode != g_cfg.auth_mode ||
+        strcmp(tmp.admin_listen, g_cfg.admin_listen) != 0)
         requires_restart = 1;
 
     /* Publish reloadable settings. */
@@ -75,9 +85,10 @@ static int apply_reload_config(void)
     ++g_reload_ok;
     mmb_mutex_unlock(&g_metrics_lock);
 
-    log_msg(LOG_INFO, "Configuration reloaded in %lld ms: %d PSK identit%s, multiplex=%s, "
-                      "padding=%s, cover=%s%s",
-            now_ms() - t0, tmp.identity_count, tmp.identity_count == 1 ? "y" : "ies",
+    log_msg(LOG_INFO, "Configuration reloaded in %lld ms: auth=%s, %d identit%s, "
+                      "multiplex=%s, padding=%s, cover=%s%s",
+            now_ms() - t0, auth_mode_name(tmp.auth_mode), tmp.identity_count,
+            tmp.identity_count == 1 ? "y" : "ies",
             tmp.multiplex ? "on" : "off", tmp.padding ? "on" : "off",
             tmp.cover_traffic ? "on" : "off",
             requires_restart ? "; some listener/TLS changes require a restart" : "");
@@ -190,16 +201,20 @@ static void http_handle_request(socket_t fd)
         sb_init(&sb);
         sb_appendf(&sb,
                    "{\"program\":\"%s\",\"version\":\"%s\",\"mode\":\"%s\","
+                   "\"auth_mode\":\"%s\","
                    "\"active_connections\":%lld,\"connections_total\":%lld,"
                    "\"handshakes_ok_total\":%lld,\"handshakes_fail_total\":%lld,"
+                   "\"esim_auth_failures_total\":%lld,"
                    "\"mux_sessions_active\":%lld,\"mux_streams_active\":%lld,"
                    "\"identities\":[",
                    MMPROG_NAME, MMPROG_VERSION,
                    g_cfg.mode == MODE_SERVER ? "server" : "client",
+                   auth_mode_name(g_cfg.auth_mode),
                    atomic64_get(&g_metric_active_connections),
                    atomic64_get(&g_total_connections),
                    atomic64_get(&g_handshake_ok_total),
                    atomic64_get(&g_handshake_fail_total),
+                   atomic64_get(&g_esim_auth_failures),
                    atomic64_get(&g_mux_sessions_active),
                    atomic64_get(&g_mux_streams_active));
         mmb_mutex_lock(&g_auth_lock);

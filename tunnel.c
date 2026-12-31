@@ -74,6 +74,8 @@ typedef int socket_t;
 #include <openssl/engine.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
+#include <openssl/hmac.h>
+#include <openssl/rand.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
 
@@ -101,12 +103,54 @@ typedef enum
     MODE_SERVER
 } AppMode;
 
+typedef enum
+{
+    AUTH_PSK = 0,
+    AUTH_CERT,
+    AUTH_ESIM
+} AuthMode;
+
+static const char *auth_mode_name(int mode)
+{
+    switch (mode)
+    {
+    case AUTH_PSK:
+        return "psk";
+    case AUTH_CERT:
+        return "cert";
+    case AUTH_ESIM:
+        return "esim";
+    default:
+        return "unknown";
+    }
+}
+
 typedef struct
 {
     char name[128];
     char psk_secret[512];
     unsigned char psk[64];
     size_t psk_len;
+    /* eSIM/mTLS: bind the identity to the client certificate. */
+    char cert_cn[256];
+    char cert_fingerprint[65]; /* lowercase hex SHA-256, empty = not checked */
+    /* Second factor: per-device challenge-response secret (HMAC-SHA256). */
+    char mfa_secret[512];
+    unsigned char mfa_key[64];
+    size_t mfa_key_len;
+    /* Third factor: TOTP (RFC 6238, HMAC-SHA256, 30 s, 6 digits). */
+    char totp_secret[512];
+    unsigned char totp_key[64];
+    size_t totp_key_len;
+    /* Fourth factor: PIN/password verifier (PBKDF2-HMAC-SHA256). */
+    int pin_iterations;
+    unsigned char pin_salt[32];
+    size_t pin_salt_len;
+    unsigned char pin_key[32];
+    /* Fifth factor: device binding + source network allowlist. */
+    char device_id[128];
+    char source_ips[MAX_ACL_RULES][80];
+    int source_ip_count;
     char allow[MAX_ACL_RULES][160];
     int allow_count;
     char target_host[256];
@@ -163,17 +207,27 @@ typedef struct
     char cert_file[512];
     char key_file[512];
     char ca_file[512];
+    char server_name[256];       /* client: expected server cert name (SNI/verify) */
     char psk_secret[512];
     unsigned char psk[64];
     size_t psk_len;
+    char mfa_secret[512];        /* eSIM client: factor 2 (MFA) secret */
+    unsigned char mfa_key[64];
+    size_t mfa_key_len;
+    char totp_secret[512];       /* eSIM client: TOTP secret */
+    unsigned char totp_key[64];
+    size_t totp_key_len;
+    char user_pin[512];          /* eSIM client: PIN/password (knowledge) */
+    char device_id[128];         /* eSIM client: device binding */
     char psk_identity[128];
     char ciphers[1024];
     char ciphersuites[1024];
     char groups[256];
     int tls_min;
     int tls_max;
-    int use_psk;
+    AuthMode auth_mode;
     int verify_peer;
+    int verify_hostname;         /* -1 = auto (on for esim, off for legacy cert) */
 
     /* Runtime. */
     char engine_path[512];
@@ -561,7 +615,9 @@ static void cfg_defaults_into(AppConfig *c)
     c->max_queue = 128;
     c->packet_delay_ms = 0;
     c->connect_timeout_s = DEFAULT_HANDSHAKE_TIMEOUT_S;
+    c->auth_mode = AUTH_PSK;
     c->verify_peer = 0;
+    c->verify_hostname = -1;
 
     c->socks5 = 0;
     c->multiplex = 0;
@@ -725,8 +781,204 @@ static void parse_padding_buckets(AppConfig *c, const char *value)
     }
 }
 
+static int normalize_cert_fingerprint(const char *input, char out[65])
+{
+    const char *p = input;
+    char hex[65];
+    size_t n = 0;
+
+    if (input == NULL)
+        return 0;
+    while (*p == ' ' || *p == '\t')
+        ++p;
+    if (strlen(p) >= 7 &&
+        tolower((unsigned char)p[0]) == 's' &&
+        tolower((unsigned char)p[1]) == 'h' &&
+        tolower((unsigned char)p[2]) == 'a' &&
+        p[3] == '2' && p[4] == '5' && p[5] == '6' && p[6] == ':')
+        p += 7;
+    for (; *p != '\0'; ++p)
+    {
+        int h;
+        if (*p == ':' || *p == '-' || *p == ' ' || *p == '\t')
+            continue;
+        h = hex_nibble((unsigned char)*p);
+        if (h < 0 || n >= 64)
+            return 0;
+        hex[n++] = "0123456789abcdef"[h];
+    }
+    if (n != 64)
+        return 0;
+    hex[64] = '\0';
+    memcpy(out, hex, 65);
+    return 1;
+}
+
+static int parse_ip_literal(const char *text, int *family, unsigned char addr[16])
+{
+    struct in_addr v4;
+    struct in6_addr v6;
+
+    if (text == NULL || *text == '\0')
+        return 0;
+    if (inet_pton(AF_INET, text, &v4) == 1)
+    {
+        memset(addr, 0, 16);
+        memcpy(addr, &v4, sizeof(v4));
+        *family = 4;
+        return 1;
+    }
+    if (inet_pton(AF_INET6, text, &v6) == 1)
+    {
+        memcpy(addr, &v6, sizeof(v6));
+        *family = 6;
+        return 1;
+    }
+    return 0;
+}
+
+static int parse_ip_cidr_rule(const char *rule, int *family,
+                              unsigned char addr[16], int *prefix)
+{
+    char host[80];
+    const char *slash;
+    size_t hlen;
+    long bits = -1;
+    char *endp;
+
+    if (rule == NULL)
+        return 0;
+    slash = strchr(rule, '/');
+    if (slash != NULL)
+    {
+        const char *bp = slash + 1;
+        if (*bp == '\0')
+            return 0;
+        errno = 0;
+        bits = strtol(bp, &endp, 10);
+        if (endp == bp || *endp != '\0' || errno != 0 || bits < 0 || bits > 128)
+            return 0;
+        hlen = (size_t)(slash - rule);
+    }
+    else
+    {
+        hlen = strlen(rule);
+    }
+    if (hlen == 0 || hlen >= sizeof(host))
+        return 0;
+    memcpy(host, rule, hlen);
+    host[hlen] = '\0';
+    if (!parse_ip_literal(host, family, addr))
+        return 0;
+    if (slash == NULL)
+    {
+        *prefix = (*family == 4) ? 32 : 128;
+        return 1;
+    }
+    if (bits < 0 || bits > (*family == 4 ? 32 : 128))
+        return 0;
+    *prefix = (int)bits;
+    return 1;
+}
+
+static int ip_prefix_match(const unsigned char *a, const unsigned char *b, int bits)
+{
+    int full = bits / 8;
+    int rem = bits % 8;
+
+    if (full > 0 && memcmp(a, b, (size_t)full) != 0)
+        return 0;
+    if (rem != 0)
+    {
+        unsigned char mask = (unsigned char)(0xFFU << (8 - rem));
+        if ((a[full] & mask) != (b[full] & mask))
+            return 0;
+    }
+    return 1;
+}
+
+static int ip_cidr_match(const char *rule, const char *ip_text)
+{
+    int rfamily = 0, rprefix = 0, ifamily = 0;
+    unsigned char net[16];
+    unsigned char ip[16];
+
+    if (!parse_ip_cidr_rule(rule, &rfamily, net, &rprefix))
+        return 0;
+    if (!parse_ip_literal(ip_text, &ifamily, ip))
+        return 0;
+    if (rfamily != ifamily)
+        return 0;
+    return ip_prefix_match(net, ip, rprefix);
+}
+
+static int decode_hex_fixed(const char *hex, unsigned char *out, size_t out_len)
+{
+    size_t i;
+
+    if (hex == NULL || strlen(hex) != out_len * 2)
+        return 0;
+    for (i = 0; i < out_len; ++i)
+    {
+        int hi = hex_nibble((unsigned char)hex[i * 2]);
+        int lo = hex_nibble((unsigned char)hex[i * 2 + 1]);
+        if (hi < 0 || lo < 0)
+            return 0;
+        out[i] = (unsigned char)((hi << 4) | lo);
+    }
+    return 1;
+}
+
+/*
+ * Parse a PIN/password verifier:
+ *   pbkdf2-sha256$<iterations>$<salt_hex>$<derived_key_hex>
+ * salt: 8..32 bytes, derived key: 32 bytes (SHA-256).
+ */
+static int parse_pin_hash(const char *spec, int *iterations,
+                          unsigned char salt[32], size_t *salt_len,
+                          unsigned char key[32])
+{
+    const char *p;
+    const char *sep;
+    char num[16];
+    char salt_hex[65];
+    long it;
+    char *endp;
+    size_t n;
+
+    if (spec == NULL || strncmp(spec, "pbkdf2-sha256$", 14) != 0)
+        return 0;
+    p = spec + 14;
+    sep = strchr(p, '$');
+    if (sep == NULL || sep == p || (size_t)(sep - p) >= sizeof(num))
+        return 0;
+    memcpy(num, p, (size_t)(sep - p));
+    num[sep - p] = '\0';
+    errno = 0;
+    it = strtol(num, &endp, 10);
+    if (endp == num || *endp != '\0' || errno != 0 || it < 1000 || it > 10000000)
+        return 0;
+    p = sep + 1;
+    sep = strchr(p, '$');
+    if (sep == NULL)
+        return 0;
+    n = (size_t)(sep - p);
+    if (n < 16 || n > 64 || (n & 1U) != 0)
+        return 0;
+    memcpy(salt_hex, p, n);
+    salt_hex[n] = '\0';
+    if (!decode_hex_fixed(salt_hex, salt, n / 2))
+        return 0;
+    p = sep + 1;
+    if (!decode_hex_fixed(p, key, 32))
+        return 0;
+    *iterations = (int)it;
+    *salt_len = n / 2;
+    return 1;
+}
+
 static int parse_identity_setting(config_setting_t *s, IdentityCfg *id,
-                                  char *err, size_t err_size)
+                                  int allow_no_psk, char *err, size_t err_size)
 {
     const char *v = NULL;
     int iv = 0;
@@ -737,14 +989,144 @@ static int parse_identity_setting(config_setting_t *s, IdentityCfg *id,
     else
         copy_string(id->name, sizeof(id->name), "unnamed");
 
+    v = NULL;
     if (config_setting_lookup_string(s, "psk", &v) != CONFIG_TRUE || v == NULL)
+    {
+        v = NULL;
         (void)config_setting_lookup_string(s, "psk_key", &v);
+    }
     if (v == NULL || *v == '\0')
     {
-        snprintf(err, err_size, "identity '%s': psk is missing", id->name);
-        return 0;
+        if (!allow_no_psk)
+        {
+            snprintf(err, err_size, "identity '%s': psk is missing", id->name);
+            return 0;
+        }
+        id->psk_secret[0] = '\0';
     }
-    copy_string(id->psk_secret, sizeof(id->psk_secret), v);
+    else
+    {
+        copy_string(id->psk_secret, sizeof(id->psk_secret), v);
+    }
+
+    v = NULL;
+    if (config_setting_lookup_string(s, "cert_cn", &v) != CONFIG_TRUE || v == NULL)
+    {
+        v = NULL;
+        (void)config_setting_lookup_string(s, "certificate_cn", &v);
+    }
+    if (v != NULL && *v != '\0')
+        copy_string(id->cert_cn, sizeof(id->cert_cn), v);
+
+    v = NULL;
+    if (config_setting_lookup_string(s, "cert_fingerprint", &v) != CONFIG_TRUE || v == NULL)
+    {
+        v = NULL;
+        (void)config_setting_lookup_string(s, "certificate_fingerprint", &v);
+    }
+    if (v == NULL || *v == '\0')
+    {
+        v = NULL;
+        (void)config_setting_lookup_string(s, "cert_sha256", &v);
+    }
+    if (v == NULL || *v == '\0')
+    {
+        v = NULL;
+        (void)config_setting_lookup_string(s, "fingerprint", &v);
+    }
+    if (v != NULL && *v != '\0')
+    {
+        if (!normalize_cert_fingerprint(v, id->cert_fingerprint))
+        {
+            snprintf(err, err_size,
+                     "identity '%s': invalid cert_fingerprint (expected 64 hex chars SHA-256)",
+                     id->name);
+            return 0;
+        }
+    }
+
+    v = NULL;
+    if (config_setting_lookup_string(s, "mfa_key", &v) != CONFIG_TRUE || v == NULL)
+    {
+        v = NULL;
+        (void)config_setting_lookup_string(s, "mfa_secret", &v);
+    }
+    if (v != NULL && *v != '\0')
+        copy_string(id->mfa_secret, sizeof(id->mfa_secret), v);
+
+    v = NULL;
+    if (config_setting_lookup_string(s, "totp_secret", &v) != CONFIG_TRUE || v == NULL)
+    {
+        v = NULL;
+        (void)config_setting_lookup_string(s, "totp_key", &v);
+    }
+    if (v != NULL && *v != '\0')
+        copy_string(id->totp_secret, sizeof(id->totp_secret), v);
+
+    v = NULL;
+    if (config_setting_lookup_string(s, "pin_hash", &v) != CONFIG_TRUE || v == NULL)
+    {
+        v = NULL;
+        (void)config_setting_lookup_string(s, "password_hash", &v);
+    }
+    if (v != NULL && *v != '\0')
+    {
+        if (!parse_pin_hash(v, &id->pin_iterations, id->pin_salt,
+                            &id->pin_salt_len, id->pin_key))
+        {
+            snprintf(err, err_size,
+                     "identity '%s': invalid pin_hash "
+                     "(expected pbkdf2-sha256$<iterations>$<salt_hex>$<hash_hex>)",
+                     id->name);
+            return 0;
+        }
+    }
+
+    v = NULL;
+    if (config_setting_lookup_string(s, "device_id", &v) == CONFIG_TRUE &&
+        v != NULL && *v != '\0')
+    {
+        if (strlen(v) >= sizeof(id->device_id))
+        {
+            snprintf(err, err_size, "identity '%s': device_id is too long (max %zu)",
+                     id->name, sizeof(id->device_id) - 1);
+            return 0;
+        }
+        copy_string(id->device_id, sizeof(id->device_id), v);
+    }
+
+    {
+        config_setting_t *src_ips = config_setting_get_member(s, "source_ips");
+        if (src_ips != NULL)
+        {
+            int n, i;
+            if (!config_setting_is_list(src_ips) && !config_setting_is_array(src_ips))
+            {
+                snprintf(err, err_size, "identity '%s': source_ips must be a list",
+                         id->name);
+                return 0;
+            }
+            n = config_setting_length(src_ips);
+            for (i = 0; i < n && id->source_ip_count < MAX_ACL_RULES; ++i)
+            {
+                const char *rule = config_setting_get_string_elem(src_ips, i);
+                int family = 0;
+                int prefix = 0;
+                unsigned char addr[16];
+                if (rule == NULL || *rule == '\0' ||
+                    !parse_ip_cidr_rule(rule, &family, addr, &prefix) ||
+                    strlen(rule) >= sizeof(id->source_ips[0]))
+                {
+                    snprintf(err, err_size,
+                             "identity '%s': invalid source_ips rule '%s'",
+                             id->name, rule != NULL ? rule : "");
+                    return 0;
+                }
+                copy_string(id->source_ips[id->source_ip_count++],
+                            sizeof(id->source_ips[0]), rule);
+            }
+        }
+    }
 
     {
         config_setting_t *allow = config_setting_get_member(s, "allow");
@@ -765,6 +1147,7 @@ static int parse_identity_setting(config_setting_t *s, IdentityCfg *id,
             copy_string(id->allow[id->allow_count++], sizeof(id->allow[0]), "*:*");
     }
 
+    v = NULL;
     if (config_setting_lookup_string(s, "target", &v) == CONFIG_TRUE && v != NULL && *v != '\0')
     {
         if (!parse_host_port(v, id->target_host, sizeof(id->target_host), &id->target_port))
@@ -815,6 +1198,7 @@ static int read_config_into(const char *filename, AppMode mode, AppConfig *c,
     char tmp_text[64] = "";
     char err[256];
     int socks = 0;
+    int explicit_auth = -1;
 
     errbuf[0] = '\0';
     cfg_defaults_into(c);
@@ -881,6 +1265,24 @@ static int read_config_into(const char *filename, AppMode mode, AppConfig *c,
     snprintf(path, sizeof(path), "%s.verify_peer", section);
     cfg_get_bool(&cfg, path, &c->verify_peer, c->verify_peer);
 
+    if (auth[0] != '\0')
+    {
+        if (strcmp(auth, "psk") == 0)
+            explicit_auth = AUTH_PSK;
+        else if (strcmp(auth, "cert") == 0 || strcmp(auth, "certificate") == 0)
+            explicit_auth = AUTH_CERT;
+        else if (strcmp(auth, "esim") == 0 || strcmp(auth, "mtls") == 0 ||
+                 strcmp(auth, "esim-mtls") == 0 || strcmp(auth, "mutual") == 0)
+            explicit_auth = AUTH_ESIM;
+        else
+        {
+            snprintf(errbuf, err_size,
+                     "Unsupported auth mode '%s' (use psk, cert or esim/mtls)", auth);
+            config_destroy(&cfg);
+            return 0;
+        }
+    }
+
     if (mode == MODE_CLIENT)
     {
         cfg_get_string(&cfg, "client.server_ip", c->remote_host,
@@ -895,6 +1297,23 @@ static int read_config_into(const char *filename, AppMode mode, AppConfig *c,
                            sizeof(c->psk_secret), NULL);
         cfg_get_string(&cfg, "client.client_psk_hint", c->psk_identity,
                        sizeof(c->psk_identity), NULL);
+        cfg_get_string(&cfg, "client.server_name", c->server_name,
+                       sizeof(c->server_name), NULL);
+        cfg_get_bool(&cfg, "client.verify_hostname", &c->verify_hostname,
+                     c->verify_hostname);
+        cfg_get_string(&cfg, "client.mfa_key", c->mfa_secret, sizeof(c->mfa_secret), NULL);
+        if (c->mfa_secret[0] == '\0')
+            cfg_get_string(&cfg, "client.mfa_secret", c->mfa_secret,
+                           sizeof(c->mfa_secret), NULL);
+        cfg_get_string(&cfg, "client.totp_secret", c->totp_secret,
+                       sizeof(c->totp_secret), NULL);
+        if (c->totp_secret[0] == '\0')
+            cfg_get_string(&cfg, "client.totp_key", c->totp_secret,
+                           sizeof(c->totp_secret), NULL);
+        cfg_get_string(&cfg, "client.user_pin", c->user_pin, sizeof(c->user_pin), NULL);
+        if (c->user_pin[0] == '\0')
+            cfg_get_string(&cfg, "client.pin", c->user_pin, sizeof(c->user_pin), NULL);
+        cfg_get_string(&cfg, "client.device_id", c->device_id, sizeof(c->device_id), NULL);
 
         cfg_get_bool(&cfg, "client.socks5", &socks, 0);
         if (!socks)
@@ -974,6 +1393,8 @@ static int read_config_into(const char *filename, AppMode mode, AppConfig *c,
                     return 0;
                 }
                 if (!parse_identity_setting(elem, &c->identities[c->identity_count],
+                                            explicit_auth != AUTH_PSK &&
+                                                explicit_auth != AUTH_CERT,
                                             errbuf, err_size))
                 {
                     config_destroy(&cfg);
@@ -994,28 +1415,46 @@ static int read_config_into(const char *filename, AppMode mode, AppConfig *c,
     }
 
     /* Decide authentication mode. */
-    if (strcmp(auth, "psk") == 0)
-        c->use_psk = 1;
-    else if (strcmp(auth, "cert") == 0 || strcmp(auth, "certificate") == 0)
-        c->use_psk = 0;
+    if (explicit_auth >= 0)
+    {
+        c->auth_mode = (AuthMode)explicit_auth;
+    }
     else if (strstr(c->ciphers, "PSK") != NULL)
-        c->use_psk = 1;
-    else if (mode == MODE_SERVER && c->identity_count > 0)
-        c->use_psk = 1;
-    else if (mode == MODE_CLIENT && c->psk_secret[0] != '\0')
-        c->use_psk = 1;
-    else if (c->cert_file[0] != '\0' && c->key_file[0] != '\0' && c->ciphers[0] != '\0')
-        c->use_psk = 0;
-    else if (mode == MODE_SERVER &&
-             (c->cert_file[0] == '\0' || c->key_file[0] == '\0') &&
-             c->psk_secret[0] == '\0')
-        c->use_psk = 1;
+    {
+        c->auth_mode = AUTH_PSK;
+    }
     else
-        c->use_psk = 1;
+    {
+        int has_cert_identity = 0;
+        int has_psk_identity = 0;
+        int i;
+        for (i = 0; i < c->identity_count; ++i)
+        {
+            if (c->identities[i].psk_secret[0] != '\0')
+                has_psk_identity = 1;
+            if (c->identities[i].cert_cn[0] != '\0' ||
+                c->identities[i].cert_fingerprint[0] != '\0')
+                has_cert_identity = 1;
+        }
+        if (mode == MODE_SERVER && has_cert_identity && !has_psk_identity)
+            c->auth_mode = AUTH_ESIM;
+        else if (mode == MODE_SERVER && c->identity_count > 0)
+            c->auth_mode = AUTH_PSK;
+        else if (mode == MODE_CLIENT && c->psk_secret[0] != '\0')
+            c->auth_mode = AUTH_PSK;
+        else if (c->cert_file[0] != '\0' && c->key_file[0] != '\0' && c->ciphers[0] != '\0')
+            c->auth_mode = AUTH_CERT;
+        else if (mode == MODE_SERVER &&
+                 (c->cert_file[0] == '\0' || c->key_file[0] == '\0') &&
+                 c->psk_secret[0] == '\0')
+            c->auth_mode = AUTH_PSK;
+        else
+            c->auth_mode = AUTH_PSK;
+    }
 
     if (c->ciphers[0] == '\0')
     {
-        if (c->use_psk)
+        if (c->auth_mode == AUTH_PSK)
             copy_string(c->ciphers, sizeof(c->ciphers),
                         "DHE-PSK-BIGN-WITH-BELT-CTR-MAC-HBELT:"
                         "DHE-PSK-BIGN-WITH-BELT-DWP-HBELT");
@@ -1029,7 +1468,15 @@ static int read_config_into(const char *filename, AppMode mode, AppConfig *c,
                     "TLS_BELT_CHE256_BELT_HASH:"
                     "TLS_BASH_PRG_AE2561_BASH256");
 
-    if (c->use_psk)
+    if (c->auth_mode != AUTH_PSK && strstr(c->ciphers, "PSK") != NULL)
+    {
+        snprintf(errbuf, err_size,
+                 "auth mode '%s' requires certificate ciphers without PSK",
+                 auth_mode_name(c->auth_mode));
+        return 0;
+    }
+
+    if (c->auth_mode == AUTH_PSK)
     {
         if (mode == MODE_CLIENT)
         {
@@ -1082,6 +1529,154 @@ static int read_config_into(const char *filename, AppMode mode, AppConfig *c,
         memcpy(c->psk, c->identities[0].psk, c->psk_len);
         copy_string(c->psk_identity, sizeof(c->psk_identity), c->identities[0].name);
     }
+    else if (c->auth_mode == AUTH_ESIM)
+    {
+        if (c->cert_file[0] == '\0' || c->key_file[0] == '\0')
+        {
+            snprintf(errbuf, err_size,
+                     "eSIM auth mode requires %s.certificate and %s.private_key",
+                     mode == MODE_SERVER ? "server" : "client",
+                     mode == MODE_SERVER ? "server" : "client");
+            return 0;
+        }
+        if (c->ca_file[0] == '\0')
+        {
+            snprintf(errbuf, err_size,
+                     "eSIM auth mode requires %s.ca_file to verify the peer certificate",
+                     mode == MODE_SERVER ? "server" : "client");
+            return 0;
+        }
+        if (mode == MODE_CLIENT)
+        {
+            if (c->mfa_secret[0] == '\0')
+            {
+                snprintf(errbuf, err_size,
+                         "eSIM auth mode requires client.mfa_key (factor 2)");
+                return 0;
+            }
+            if (!prepare_psk(c->mfa_secret, c->mfa_key, sizeof(c->mfa_key),
+                             &c->mfa_key_len, err, sizeof(err)))
+            {
+                snprintf(errbuf, err_size, "Invalid client.mfa_key: %s", err);
+                return 0;
+            }
+            if (c->totp_secret[0] == '\0')
+            {
+                snprintf(errbuf, err_size,
+                         "eSIM auth mode requires client.totp_secret (factor 3)");
+                return 0;
+            }
+            if (!prepare_psk(c->totp_secret, c->totp_key, sizeof(c->totp_key),
+                             &c->totp_key_len, err, sizeof(err)))
+            {
+                snprintf(errbuf, err_size, "Invalid client.totp_secret: %s", err);
+                return 0;
+            }
+            if (c->user_pin[0] == '\0')
+            {
+                snprintf(errbuf, err_size,
+                         "eSIM auth mode requires client.user_pin (factor 4)");
+                return 0;
+            }
+            if (c->device_id[0] == '\0')
+            {
+                snprintf(errbuf, err_size,
+                         "eSIM auth mode requires client.device_id (factor 5)");
+                return 0;
+            }
+        }
+        else
+        {
+            int i, j;
+            if (c->identity_count == 0)
+            {
+                snprintf(errbuf, err_size,
+                         "eSIM auth mode requires at least one server.identities entry "
+                         "with certificate, MFA, TOTP, PIN and device/network binding");
+                return 0;
+            }
+            for (i = 0; i < c->identity_count; ++i)
+            {
+                IdentityCfg *id = &c->identities[i];
+                if (id->cert_cn[0] == '\0' && id->cert_fingerprint[0] == '\0')
+                {
+                    snprintf(errbuf, err_size,
+                             "identity '%s': eSIM mode requires cert_cn and/or cert_fingerprint",
+                             id->name);
+                    return 0;
+                }
+                if (id->mfa_secret[0] == '\0')
+                {
+                    snprintf(errbuf, err_size,
+                             "identity '%s': eSIM mode requires mfa_key (factor 2)",
+                             id->name);
+                    return 0;
+                }
+                if (!prepare_psk(id->mfa_secret, id->mfa_key, sizeof(id->mfa_key),
+                                 &id->mfa_key_len, err, sizeof(err)))
+                {
+                    snprintf(errbuf, err_size,
+                             "identity '%s': invalid mfa_key: %s", id->name, err);
+                    return 0;
+                }
+                if (id->totp_secret[0] == '\0')
+                {
+                    snprintf(errbuf, err_size,
+                             "identity '%s': eSIM mode requires totp_secret (factor 3)",
+                             id->name);
+                    return 0;
+                }
+                if (!prepare_psk(id->totp_secret, id->totp_key, sizeof(id->totp_key),
+                                 &id->totp_key_len, err, sizeof(err)))
+                {
+                    snprintf(errbuf, err_size,
+                             "identity '%s': invalid totp_secret: %s", id->name, err);
+                    return 0;
+                }
+                if (id->pin_iterations == 0 || id->pin_salt_len == 0)
+                {
+                    snprintf(errbuf, err_size,
+                             "identity '%s': eSIM mode requires pin_hash (factor 4)",
+                             id->name);
+                    return 0;
+                }
+                if (id->device_id[0] == '\0')
+                {
+                    snprintf(errbuf, err_size,
+                             "identity '%s': eSIM mode requires device_id (factor 5)",
+                             id->name);
+                    return 0;
+                }
+                if (id->source_ip_count == 0)
+                {
+                    snprintf(errbuf, err_size,
+                             "identity '%s': eSIM mode requires source_ips (factor 5)",
+                             id->name);
+                    return 0;
+                }
+                for (j = 0; j < i; ++j)
+                {
+                    IdentityCfg *other = &c->identities[j];
+                    if (strcmp(id->cert_cn, other->cert_cn) == 0 &&
+                        strcmp(id->cert_fingerprint, other->cert_fingerprint) == 0)
+                    {
+                        snprintf(errbuf, err_size,
+                                 "identities '%s' and '%s' share the same certificate binding",
+                                 other->name, id->name);
+                        return 0;
+                    }
+                    if (strcmp(id->device_id, other->device_id) == 0)
+                    {
+                        snprintf(errbuf, err_size,
+                                 "identities '%s' and '%s' share the same device_id",
+                                 other->name, id->name);
+                        return 0;
+                    }
+                }
+            }
+        }
+        c->verify_peer = 1;
+    }
     else
     {
         if (mode == MODE_SERVER && (c->cert_file[0] == '\0' || c->key_file[0] == '\0'))
@@ -1090,6 +1685,16 @@ static int read_config_into(const char *filename, AppMode mode, AppConfig *c,
                      "Certificate mode requires server.certificate and server.private_key");
             return 0;
         }
+    }
+
+    if (c->verify_hostname < 0)
+        c->verify_hostname = (c->auth_mode == AUTH_ESIM) ? 1 : 0;
+    if (mode == MODE_CLIENT && c->auth_mode != AUTH_PSK &&
+        c->verify_hostname && !c->verify_peer)
+    {
+        snprintf(errbuf, err_size,
+                 "client.verify_hostname requires verify_peer = true");
+        return 0;
     }
 
     if (c->connect_timeout_s <= 0)
@@ -1645,6 +2250,560 @@ static int psk_find_session_callback(SSL *ssl, const unsigned char *identity,
     return 1;
 }
 
+static int verify_cert_callback(int preverify_ok, X509_STORE_CTX *ctx)
+{
+    if (!preverify_ok)
+    {
+        int err = X509_STORE_CTX_get_error(ctx);
+        int depth = X509_STORE_CTX_get_error_depth(ctx);
+        char cn[256] = "";
+        X509 *cert = X509_STORE_CTX_get_current_cert(ctx);
+
+        if (cert != NULL &&
+            X509_NAME_get_text_by_NID(X509_get_subject_name(cert), NID_commonName,
+                                      cn, (int)sizeof(cn)) < 0)
+            cn[0] = '\0';
+        log_msg(LOG_WARN, "BTLS peer certificate rejected (depth %d, CN='%s'): %s",
+                depth, cn[0] != '\0' ? cn : "(none)",
+                X509_verify_cert_error_string(err));
+    }
+    return preverify_ok;
+}
+
+static int is_ip_literal_host(const char *host)
+{
+    struct in_addr v4;
+    struct in6_addr v6;
+
+    if (host == NULL || *host == '\0')
+        return 0;
+    return inet_pton(AF_INET, host, &v4) == 1 ||
+           inet_pton(AF_INET6, host, &v6) == 1;
+}
+
+static int configure_client_hostname(SSL *ssl, const char *host)
+{
+    if (is_ip_literal_host(host))
+    {
+        X509_VERIFY_PARAM *param = SSL_get0_param(ssl);
+        if (param == NULL || X509_VERIFY_PARAM_set1_ip_asc(param, host) != 1)
+            return 0;
+    }
+    else
+    {
+        if (SSL_set1_host(ssl, host) != 1)
+            return 0;
+        if (SSL_set_tlsext_host_name(ssl, host) != 1)
+            return 0;
+    }
+    return 1;
+}
+
+/* Extract subject CN (optional) and SHA-256 fingerprint of the peer DER cert. */
+static int esim_peer_cert_info(SSL *ssl, char *cn, size_t cn_size,
+                               char *fingerprint, size_t fingerprint_size)
+{
+    X509 *cert;
+    unsigned char digest[EVP_MAX_MD_SIZE];
+    unsigned int digest_len = 0;
+    int i;
+
+    if (cn != NULL && cn_size > 0)
+        cn[0] = '\0';
+    if (fingerprint != NULL && fingerprint_size > 0)
+        fingerprint[0] = '\0';
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+    cert = SSL_get1_peer_certificate(ssl);
+#else
+    cert = SSL_get_peer_certificate(ssl);
+#endif
+    if (cert == NULL)
+        return 0;
+
+    if (cn != NULL && cn_size > 0)
+    {
+        int n = X509_NAME_get_text_by_NID(X509_get_subject_name(cert), NID_commonName,
+                                          cn, (int)cn_size);
+        if (n < 0)
+            cn[0] = '\0';
+        else
+            cn[cn_size - 1] = '\0';
+    }
+    if (fingerprint != NULL && fingerprint_size >= 65)
+    {
+        static const char hex[] = "0123456789abcdef";
+        if (X509_digest(cert, EVP_sha256(), digest, &digest_len) != 1 ||
+            digest_len != 32)
+        {
+            X509_free(cert);
+            return 0;
+        }
+        for (i = 0; i < 32; ++i)
+        {
+            fingerprint[i * 2] = hex[(digest[i] >> 4) & 0x0F];
+            fingerprint[i * 2 + 1] = hex[digest[i] & 0x0F];
+        }
+        fingerprint[64] = '\0';
+    }
+    X509_free(cert);
+    return 1;
+}
+
+/*
+ * eSIM server side: after a successful mutual handshake, bind the verified
+ * client certificate to one of the configured identities.
+ */
+static int esim_authenticate_peer(SSL *ssl)
+{
+    char cn[256] = "";
+    char fingerprint[65] = "";
+    char identity[128] = "";
+    long verify_result;
+    int matches;
+
+    verify_result = SSL_get_verify_result(ssl);
+    if (verify_result != X509_V_OK)
+    {
+        log_msg(LOG_WARN, "eSIM client certificate verification failed: %s",
+                X509_verify_cert_error_string(verify_result));
+        return 0;
+    }
+    if (!esim_peer_cert_info(ssl, cn, sizeof(cn), fingerprint, sizeof(fingerprint)))
+    {
+        log_msg(LOG_WARN, "eSIM client did not present a certificate");
+        return 0;
+    }
+    matches = auth_match_cert_identity(cn, fingerprint, identity, sizeof(identity));
+    if (matches != 1)
+    {
+        log_msg(LOG_WARN, "eSIM client certificate CN='%s' sha256=%s %s",
+                cn[0] != '\0' ? cn : "(none)", fingerprint,
+                matches < 0 ? "matches several identities (ambiguous)"
+                            : "is not bound to any configured identity");
+        return 0;
+    }
+    ssl_set_identity(ssl, identity);
+    log_msg(LOG_INFO, "eSIM client certificate matched identity: identity='%s' CN='%s' sha256=%s",
+            identity, cn[0] != '\0' ? cn : "(none)", fingerprint);
+    return 1;
+}
+
+/*
+ * eSIM five-factor authentication, performed inside the mutually authenticated
+ * BTLS channel right after the TLS handshake:
+ *   1. device certificate (bound to the identity by CN and/or SHA-256);
+ *   2. HMAC-SHA256 challenge-response with the per-device mfa_key;
+ *   3. TOTP (RFC 6238: HMAC-SHA256, 30 s step, 6 digits, +/-1 step skew);
+ *   4. PIN/password proof via PBKDF2-HMAC-SHA256 (salt/iterations supplied by
+ *      the server, proof bound to the fresh nonce);
+ *   5. device_id match plus client source IP checked against source_ips CIDR.
+ * A fresh 32-byte nonce binds factors 2 and 4 to this handshake.
+ */
+#define ESIM_MFA_VERSION 2
+#define ESIM_MFA_NONCE_LEN 32
+#define ESIM_MFA_MAC_LEN 32
+#define ESIM_MFA_CHALLENGE_FIXED_LEN (4 + 1 + ESIM_MFA_NONCE_LEN + 4 + 1)
+#define ESIM_MFA_RESPONSE_FIXED_LEN (ESIM_MFA_MAC_LEN + 4 + ESIM_MFA_MAC_LEN + 1)
+#define ESIM_TOTP_PERIOD 30
+#define ESIM_TOTP_DIGITS 1000000U
+#define ESIM_TOTP_SKEW_STEPS 1
+#define ESIM_MAX_DEVICE_ID 127
+static const unsigned char kEsimMfaMagic[4] = { 'M', 'M', 'F', 'A' };
+static const char kEsimMfaLabel[] = "mmbeltunnel-esim-mfa-v2";
+static const char kEsimPinLabel[] = "mmbeltunnel-esim-pin-v2";
+
+static void esim_put_u32(unsigned char *out, unsigned int value)
+{
+    out[0] = (unsigned char)((value >> 24) & 0xFFU);
+    out[1] = (unsigned char)((value >> 16) & 0xFFU);
+    out[2] = (unsigned char)((value >> 8) & 0xFFU);
+    out[3] = (unsigned char)(value & 0xFFU);
+}
+
+static unsigned int esim_get_u32(const unsigned char *in)
+{
+    return ((unsigned int)in[0] << 24) | ((unsigned int)in[1] << 16) |
+           ((unsigned int)in[2] << 8) | (unsigned int)in[3];
+}
+
+static int esim_hmac_mac(const char *label, const unsigned char *key, size_t key_len,
+                         const unsigned char nonce[ESIM_MFA_NONCE_LEN],
+                         unsigned char mac[ESIM_MFA_MAC_LEN])
+{
+    unsigned char msg[128];
+    unsigned char full[EVP_MAX_MD_SIZE];
+    unsigned int full_len = 0;
+    size_t label_len = strlen(label);
+    int ok = 0;
+
+    if (key == NULL || key_len == 0 || label == NULL ||
+        label_len + ESIM_MFA_NONCE_LEN > sizeof(msg))
+        return 0;
+    memcpy(msg, label, label_len);
+    memcpy(msg + label_len, nonce, ESIM_MFA_NONCE_LEN);
+    if (HMAC(EVP_sha256(), key, (int)key_len, msg,
+             label_len + ESIM_MFA_NONCE_LEN, full, &full_len) != NULL &&
+        full_len == ESIM_MFA_MAC_LEN)
+    {
+        memcpy(mac, full, ESIM_MFA_MAC_LEN);
+        ok = 1;
+    }
+    OPENSSL_cleanse(msg, sizeof(msg));
+    OPENSSL_cleanse(full, sizeof(full));
+    return ok;
+}
+
+static int esim_totp_code(const unsigned char *key, size_t key_len,
+                          unsigned long long step, unsigned int *code)
+{
+    unsigned char msg[8];
+    unsigned char mac[EVP_MAX_MD_SIZE];
+    unsigned int mac_len = 0;
+    unsigned int offset;
+    unsigned int bin;
+    int i;
+    int ok = 0;
+
+    if (key == NULL || key_len == 0 || code == NULL)
+        return 0;
+    for (i = 7; i >= 0; --i)
+    {
+        msg[i] = (unsigned char)(step & 0xFFU);
+        step >>= 8;
+    }
+    if (HMAC(EVP_sha256(), key, (int)key_len, msg, sizeof(msg), mac, &mac_len) != NULL &&
+        mac_len >= 20)
+    {
+        offset = mac[mac_len - 1] & 0x0FU;
+        if (offset + 4U <= mac_len)
+        {
+            bin = ((unsigned int)(mac[offset] & 0x7FU) << 24) |
+                  ((unsigned int)mac[offset + 1] << 16) |
+                  ((unsigned int)mac[offset + 2] << 8) |
+                  (unsigned int)mac[offset + 3];
+            *code = bin % ESIM_TOTP_DIGITS;
+            ok = 1;
+        }
+    }
+    OPENSSL_cleanse(mac, sizeof(mac));
+    return ok;
+}
+
+static int esim_totp_verify(const unsigned char *key, size_t key_len,
+                            unsigned int supplied)
+{
+    time_t now = time(NULL);
+    unsigned long long step;
+    int delta;
+
+    if (now == (time_t)-1)
+        return 0;
+    step = (unsigned long long)now / ESIM_TOTP_PERIOD;
+    for (delta = -ESIM_TOTP_SKEW_STEPS; delta <= ESIM_TOTP_SKEW_STEPS; ++delta)
+    {
+        unsigned long long candidate_step;
+        unsigned int expected = 0;
+
+        if (delta < 0)
+        {
+            if (step < (unsigned long long)(-delta))
+                continue;
+            candidate_step = step - (unsigned long long)(-delta);
+        }
+        else
+        {
+            candidate_step = step + (unsigned long long)delta;
+        }
+        if (!esim_totp_code(key, key_len, candidate_step, &expected))
+            return 0;
+        if (CRYPTO_memcmp(&expected, &supplied, sizeof(expected)) == 0)
+            return 1;
+    }
+    return 0;
+}
+
+static int esim_peer_ip(SSL *ssl, char *out, size_t out_size)
+{
+    struct sockaddr_storage addr;
+    socklen_t addr_len = (socklen_t)sizeof(addr);
+    char serv[16];
+    int fd;
+
+    if (ssl == NULL || out == NULL || out_size == 0)
+        return 0;
+    fd = SSL_get_fd(ssl);
+    if (fd < 0)
+        return 0;
+    memset(&addr, 0, sizeof(addr));
+    if (getpeername((socket_t)fd, (struct sockaddr *)&addr, &addr_len) != 0)
+        return 0;
+    if (getnameinfo((struct sockaddr *)&addr, addr_len, out, (socklen_t)out_size,
+                    serv, (socklen_t)sizeof(serv),
+                    NI_NUMERICHOST | NI_NUMERICSERV) != 0)
+        return 0;
+    return 1;
+}
+
+static int esim_mfa_server_handshake(SSL *ssl, int timeout_ms)
+{
+    unsigned char challenge[ESIM_MFA_CHALLENGE_FIXED_LEN + 32];
+    unsigned char fixed[ESIM_MFA_RESPONSE_FIXED_LEN];
+    unsigned char device[ESIM_MAX_DEVICE_ID + 1];
+    unsigned char expected[ESIM_MFA_MAC_LEN];
+    unsigned char status = 1;
+    IdentitySnapshot snap;
+    const char *identity = ssl_get_identity(ssl);
+    char peer_ip[64] = "";
+    size_t challenge_len;
+    size_t device_len;
+    size_t expected_device_len = 0;
+    unsigned int supplied_code;
+    unsigned long iterations;
+    int ok = 0;
+
+    memset(&snap, 0, sizeof(snap));
+    memset(expected, 0, sizeof(expected));
+    memset(device, 0, sizeof(device));
+    if (identity == NULL || !auth_copy_identity(identity, &snap) ||
+        snap.mfa_key_len == 0 || snap.totp_key_len == 0 ||
+        snap.pin_iterations == 0 || snap.pin_salt_len == 0 ||
+        snap.device_id[0] == '\0' || snap.source_ip_count == 0)
+    {
+        log_msg(LOG_WARN, "eSIM: identity '%s' is missing multi-factor settings",
+                identity != NULL ? identity : "<none>");
+        goto cleanup;
+    }
+    if (!esim_peer_ip(ssl, peer_ip, sizeof(peer_ip)))
+        copy_string(peer_ip, sizeof(peer_ip), "unknown");
+    if (!auth_source_ip_allowed(&snap, peer_ip))
+    {
+        log_msg(LOG_WARN,
+                "eSIM factor 5 (network): source IP '%s' is not allowed for identity '%s'",
+                peer_ip, identity);
+        if (ssl_write_all_timeout(ssl, &status, 1, timeout_ms))
+            (void)SSL_shutdown(ssl);
+        goto cleanup;
+    }
+
+    memcpy(challenge, kEsimMfaMagic, sizeof(kEsimMfaMagic));
+    challenge[4] = ESIM_MFA_VERSION;
+    if (RAND_bytes(challenge + 5, ESIM_MFA_NONCE_LEN) != 1)
+    {
+        log_msg(LOG_ERROR, "eSIM MFA: cannot generate server nonce");
+        goto cleanup;
+    }
+    iterations = (unsigned long)snap.pin_iterations;
+    esim_put_u32(challenge + 5 + ESIM_MFA_NONCE_LEN, (unsigned int)iterations);
+    challenge[5 + ESIM_MFA_NONCE_LEN + 4] = (unsigned char)snap.pin_salt_len;
+    memcpy(challenge + ESIM_MFA_CHALLENGE_FIXED_LEN, snap.pin_salt, snap.pin_salt_len);
+    challenge_len = ESIM_MFA_CHALLENGE_FIXED_LEN + snap.pin_salt_len;
+    if (!ssl_write_all_timeout(ssl, challenge, challenge_len, timeout_ms))
+    {
+        log_msg(LOG_WARN, "eSIM: cannot send multi-factor challenge to identity '%s'",
+                identity);
+        goto cleanup;
+    }
+    if (!ssl_read_exact_timeout(ssl, fixed, sizeof(fixed), timeout_ms))
+    {
+        log_msg(LOG_WARN, "eSIM: identity '%s' did not answer the multi-factor challenge",
+                identity);
+        goto cleanup;
+    }
+    device_len = fixed[sizeof(fixed) - 1];
+    if (device_len == 0 || device_len > ESIM_MAX_DEVICE_ID)
+    {
+        log_msg(LOG_WARN,
+                "eSIM factor 5 (device binding): identity '%s' sent an invalid device_id length",
+                identity);
+        goto send_status;
+    }
+    if (!ssl_read_exact_timeout(ssl, device, device_len, timeout_ms))
+    {
+        log_msg(LOG_WARN, "eSIM: identity '%s' did not send its device_id", identity);
+        goto cleanup;
+    }
+
+    if (!esim_hmac_mac(kEsimMfaLabel, snap.mfa_key, snap.mfa_key_len,
+                       challenge + 5, expected) ||
+        CRYPTO_memcmp(expected, fixed, ESIM_MFA_MAC_LEN) != 0)
+    {
+        log_msg(LOG_WARN, "eSIM factor 2 (MFA key): identity '%s' failed the challenge",
+                identity);
+        goto send_status;
+    }
+    supplied_code = esim_get_u32(fixed + ESIM_MFA_MAC_LEN);
+    if (!esim_totp_verify(snap.totp_key, snap.totp_key_len, supplied_code))
+    {
+        log_msg(LOG_WARN, "eSIM factor 3 (TOTP): identity '%s' supplied an invalid code",
+                identity);
+        goto send_status;
+    }
+    if (!esim_hmac_mac(kEsimPinLabel, snap.pin_key, sizeof(snap.pin_key),
+                       challenge + 5, expected) ||
+        CRYPTO_memcmp(expected, fixed + ESIM_MFA_MAC_LEN + 4, ESIM_MFA_MAC_LEN) != 0)
+    {
+        log_msg(LOG_WARN, "eSIM factor 4 (PIN): identity '%s' failed the challenge",
+                identity);
+        goto send_status;
+    }
+    expected_device_len = strlen(snap.device_id);
+    if (device_len != expected_device_len ||
+        CRYPTO_memcmp(device, snap.device_id, device_len) != 0)
+    {
+        log_msg(LOG_WARN,
+                "eSIM factor 5 (device binding): identity '%s' device_id mismatch",
+                identity);
+        goto send_status;
+    }
+
+    status = 0;
+    if (!ssl_write_all_timeout(ssl, &status, 1, timeout_ms))
+    {
+        log_msg(LOG_WARN, "eSIM: cannot send authentication status to identity '%s'",
+                identity);
+        goto cleanup;
+    }
+    log_msg(LOG_INFO,
+            "eSIM five-factor authentication passed: identity='%s' "
+            "(certificate, MFA key, TOTP, PIN, device/network binding)",
+            identity);
+    ok = 1;
+    goto cleanup;
+
+send_status:
+    if (!ssl_write_all_timeout(ssl, &status, 1, timeout_ms))
+        log_msg(LOG_WARN, "eSIM: cannot send rejection status to identity '%s'",
+                identity);
+    else
+        (void)SSL_shutdown(ssl);
+
+cleanup:
+    OPENSSL_cleanse(&snap, sizeof(snap));
+    OPENSSL_cleanse(challenge, sizeof(challenge));
+    OPENSSL_cleanse(fixed, sizeof(fixed));
+    OPENSSL_cleanse(device, sizeof(device));
+    OPENSSL_cleanse(expected, sizeof(expected));
+    return ok;
+}
+
+static int esim_mfa_client_handshake(SSL *ssl, int timeout_ms)
+{
+    unsigned char challenge[ESIM_MFA_CHALLENGE_FIXED_LEN + 32];
+    unsigned char response[ESIM_MFA_RESPONSE_FIXED_LEN + ESIM_MAX_DEVICE_ID];
+    unsigned char derived[ESIM_MFA_MAC_LEN];
+    unsigned char status = 1;
+    unsigned int iterations;
+    unsigned int code = 0;
+    size_t salt_len;
+    size_t device_len;
+    size_t response_len;
+    unsigned long long step;
+    time_t now;
+    int ok = 0;
+
+    memset(challenge, 0, sizeof(challenge));
+    memset(response, 0, sizeof(response));
+    memset(derived, 0, sizeof(derived));
+    if (g_cfg.mfa_key_len == 0 || g_cfg.totp_key_len == 0 ||
+        g_cfg.user_pin[0] == '\0' || g_cfg.device_id[0] == '\0')
+    {
+        log_msg(LOG_ERROR, "eSIM: client multi-factor settings are incomplete");
+        goto cleanup;
+    }
+    if (!ssl_read_exact_timeout(ssl, challenge, ESIM_MFA_CHALLENGE_FIXED_LEN, timeout_ms))
+    {
+        log_msg(LOG_WARN, "eSIM: server did not send a multi-factor challenge");
+        goto cleanup;
+    }
+    if (memcmp(challenge, kEsimMfaMagic, sizeof(kEsimMfaMagic)) != 0 ||
+        challenge[4] != ESIM_MFA_VERSION)
+    {
+        log_msg(LOG_WARN, "eSIM: unexpected multi-factor challenge from server");
+        goto cleanup;
+    }
+    iterations = esim_get_u32(challenge + 5 + ESIM_MFA_NONCE_LEN);
+    salt_len = challenge[ESIM_MFA_CHALLENGE_FIXED_LEN - 1];
+    if (iterations < 1000U || iterations > 10000000U ||
+        salt_len < 8 || salt_len > 32)
+    {
+        log_msg(LOG_WARN, "eSIM: server sent invalid PIN parameters");
+        goto cleanup;
+    }
+    if (!ssl_read_exact_timeout(ssl, challenge + ESIM_MFA_CHALLENGE_FIXED_LEN,
+                                salt_len, timeout_ms))
+    {
+        log_msg(LOG_WARN, "eSIM: server did not send the PIN salt");
+        goto cleanup;
+    }
+
+    if (!esim_hmac_mac(kEsimMfaLabel, g_cfg.mfa_key, g_cfg.mfa_key_len,
+                       challenge + 5, response))
+    {
+        log_msg(LOG_ERROR, "eSIM: cannot compute MFA response");
+        goto cleanup;
+    }
+    now = time(NULL);
+    if (now == (time_t)-1)
+    {
+        log_msg(LOG_ERROR, "eSIM: cannot read system time for TOTP");
+        goto cleanup;
+    }
+    step = (unsigned long long)now / ESIM_TOTP_PERIOD;
+    if (!esim_totp_code(g_cfg.totp_key, g_cfg.totp_key_len, step, &code))
+    {
+        log_msg(LOG_ERROR, "eSIM: cannot compute TOTP code");
+        goto cleanup;
+    }
+    esim_put_u32(response + ESIM_MFA_MAC_LEN, code);
+    if (PKCS5_PBKDF2_HMAC(g_cfg.user_pin, (int)strlen(g_cfg.user_pin),
+                          challenge + ESIM_MFA_CHALLENGE_FIXED_LEN, (int)salt_len,
+                          (int)iterations, EVP_sha256(), ESIM_MFA_MAC_LEN,
+                          derived) != 1)
+    {
+        log_msg(LOG_ERROR, "eSIM: cannot derive PIN proof");
+        goto cleanup;
+    }
+    if (!esim_hmac_mac(kEsimPinLabel, derived, sizeof(derived), challenge + 5,
+                       response + ESIM_MFA_MAC_LEN + 4))
+    {
+        log_msg(LOG_ERROR, "eSIM: cannot compute PIN response");
+        goto cleanup;
+    }
+    device_len = strlen(g_cfg.device_id);
+    if (device_len == 0 || device_len > ESIM_MAX_DEVICE_ID)
+    {
+        log_msg(LOG_ERROR, "eSIM: invalid client device_id");
+        goto cleanup;
+    }
+    response[ESIM_MFA_RESPONSE_FIXED_LEN - 1] = (unsigned char)device_len;
+    memcpy(response + ESIM_MFA_RESPONSE_FIXED_LEN, g_cfg.device_id, device_len);
+    response_len = ESIM_MFA_RESPONSE_FIXED_LEN + device_len;
+    if (!ssl_write_all_timeout(ssl, response, response_len, timeout_ms))
+    {
+        log_msg(LOG_WARN, "eSIM: cannot send multi-factor response to server");
+        goto cleanup;
+    }
+    if (!ssl_read_exact_timeout(ssl, &status, 1, timeout_ms))
+    {
+        log_msg(LOG_WARN,
+                "eSIM: server rejected multi-factor authentication (status not received)");
+        goto cleanup;
+    }
+    if (status != 0)
+    {
+        log_msg(LOG_WARN, "eSIM: server rejected multi-factor authentication");
+        goto cleanup;
+    }
+    log_msg(LOG_INFO, "eSIM five-factor authentication succeeded");
+    ok = 1;
+
+cleanup:
+    OPENSSL_cleanse(challenge, sizeof(challenge));
+    OPENSSL_cleanse(response, sizeof(response));
+    OPENSSL_cleanse(derived, sizeof(derived));
+    return ok;
+}
+
 static SSL_CTX *create_ssl_context(char *err, size_t err_size)
 {
     const SSL_METHOD *method;
@@ -1705,7 +2864,7 @@ static SSL_CTX *create_ssl_context(char *err, size_t err_size)
         return NULL;
     }
 
-    if (g_cfg.use_psk)
+    if (g_cfg.auth_mode == AUTH_PSK)
     {
         if (g_cfg.mode == MODE_SERVER)
         {
@@ -1752,7 +2911,11 @@ static SSL_CTX *create_ssl_context(char *err, size_t err_size)
 
         if (g_cfg.verify_peer)
         {
-            SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
+            int verify_mode = SSL_VERIFY_PEER;
+            if (g_cfg.mode == MODE_SERVER && g_cfg.auth_mode == AUTH_ESIM)
+                verify_mode |= SSL_VERIFY_FAIL_IF_NO_PEER_CERT;
+            SSL_CTX_set_verify(ctx, verify_mode,
+                               g_cfg.auth_mode == AUTH_ESIM ? verify_cert_callback : NULL);
             if (g_cfg.ca_file[0] != '\0')
             {
                 if (SSL_CTX_load_verify_locations(ctx, g_cfg.ca_file, NULL) != 1)
@@ -1785,7 +2948,6 @@ static SSL *tls_handshake(socket_t fd, int server_side, int timeout_ms)
     SSL *ssl;
     long long deadline = now_ms() + timeout_ms;
     long long started = now_ms();
-    const char *fail_cipher = NULL;
 
     ssl = SSL_new(g_ssl_ctx);
     if (ssl == NULL)
@@ -1805,6 +2967,19 @@ static SSL *tls_handshake(socket_t fd, int server_side, int timeout_ms)
     else
         SSL_set_connect_state(ssl);
 
+    if (!server_side && g_cfg.auth_mode != AUTH_PSK && g_cfg.verify_hostname)
+    {
+        const char *expected = g_cfg.server_name[0] != '\0' ? g_cfg.server_name
+                                                             : g_cfg.remote_host;
+        if (expected == NULL || *expected == '\0' ||
+            !configure_client_hostname(ssl, expected))
+        {
+            log_msg(LOG_ERROR, "Cannot set expected server certificate name '%s'",
+                    expected != NULL ? expected : "");
+            goto handshake_failed;
+        }
+    }
+
     for (;;)
     {
         int rc;
@@ -1819,6 +2994,19 @@ static SSL *tls_handshake(socket_t fd, int server_side, int timeout_ms)
         rc = server_side ? SSL_accept(ssl) : SSL_connect(ssl);
         if (rc == 1)
         {
+            if (g_cfg.auth_mode == AUTH_ESIM)
+            {
+                if (server_side)
+                {
+                    if (!esim_authenticate_peer(ssl) ||
+                        !esim_mfa_server_handshake(ssl, timeout_ms))
+                        goto handshake_failed;
+                }
+                else if (!esim_mfa_client_handshake(ssl, timeout_ms))
+                {
+                    goto handshake_failed;
+                }
+            }
             metrics_handshake(1, SSL_get_version(ssl), SSL_get_cipher_name(ssl),
                               now_ms() - started);
             log_msg(LOG_INFO, "BTLS established: %s, cipher=%s",
@@ -1851,7 +3039,9 @@ static SSL *tls_handshake(socket_t fd, int server_side, int timeout_ms)
         break;
     }
 
-    (void)fail_cipher;
+handshake_failed:
+    if (g_cfg.auth_mode == AUTH_ESIM)
+        metrics_esim_auth_failure();
     metrics_handshake(0, NULL, NULL, now_ms() - started);
     SSL_free(ssl);
     return NULL;
@@ -2795,7 +3985,31 @@ int main(int argc, char *argv[])
     DeleteCriticalSection(&g_log_lock);
 #endif
 
-    /* Do not leave the PSK in memory longer than necessary. */
+    /* Do not leave secrets in memory longer than necessary. */
     OPENSSL_cleanse(g_cfg.psk, sizeof(g_cfg.psk));
+    OPENSSL_cleanse(g_cfg.mfa_key, sizeof(g_cfg.mfa_key));
+    OPENSSL_cleanse(g_cfg.mfa_secret, sizeof(g_cfg.mfa_secret));
+    OPENSSL_cleanse(g_cfg.totp_key, sizeof(g_cfg.totp_key));
+    OPENSSL_cleanse(g_cfg.totp_secret, sizeof(g_cfg.totp_secret));
+    OPENSSL_cleanse(g_cfg.user_pin, sizeof(g_cfg.user_pin));
+    {
+        int i;
+        for (i = 0; i < g_cfg.identity_count; ++i)
+        {
+            OPENSSL_cleanse(g_cfg.identities[i].mfa_key,
+                            sizeof(g_cfg.identities[i].mfa_key));
+            OPENSSL_cleanse(g_cfg.identities[i].mfa_secret,
+                            sizeof(g_cfg.identities[i].mfa_secret));
+            OPENSSL_cleanse(g_cfg.identities[i].totp_key,
+                            sizeof(g_cfg.identities[i].totp_key));
+            OPENSSL_cleanse(g_cfg.identities[i].totp_secret,
+                            sizeof(g_cfg.identities[i].totp_secret));
+            OPENSSL_cleanse(g_cfg.identities[i].pin_key,
+                            sizeof(g_cfg.identities[i].pin_key));
+            OPENSSL_cleanse(g_cfg.identities[i].pin_salt,
+                            sizeof(g_cfg.identities[i].pin_salt));
+        }
+    }
+    OPENSSL_cleanse(g_auth_identities, sizeof(g_auth_identities));
     return 0;
 }
