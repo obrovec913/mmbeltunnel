@@ -408,10 +408,14 @@ def run_pair(name, srv_builder, cli_builder, expect_ok, admin=False,
         reasons.append(f"data={data!r}, expected_ok={expect_ok}")
     if expect_version and got_ok and f"BTLS established: {expect_version}" not in srv_text:
         reasons.append(f"server log lacks BTLS established: {expect_version}")
-    if expect_srv and expect_srv not in srv_text:
-        reasons.append(f"server log lacks {expect_srv!r}")
-    if expect_cli and expect_cli not in cli_text:
-        reasons.append(f"client log lacks {expect_cli!r}")
+    if expect_srv:
+        expected = expect_srv if isinstance(expect_srv, (tuple, list)) else (expect_srv,)
+        if not any(substr in srv_text for substr in expected):
+            reasons.append(f"server log lacks any of {list(expected)!r}")
+    if expect_cli:
+        expected = expect_cli if isinstance(expect_cli, (tuple, list)) else (expect_cli,)
+        if not any(substr in cli_text for substr in expected):
+            reasons.append(f"client log lacks any of {list(expected)!r}")
     if status_check is not None and reasons == []:
         try:
             if not status_check(status or {}, metrics):
@@ -597,7 +601,10 @@ def main():
             False,
             expect_srv="factor 5 (network): source IP '127.0.0.1' is not allowed "
                        "for identity 'dev-001'",
-            expect_cli="server did not send a multi-factor challenge",
+            # On Linux the RST from the server can arrive while the client is
+            # still finishing the TLS handshake; both outcomes mean rejection.
+            expect_cli=("server did not send a multi-factor challenge",
+                        "BTLS handshake"),
         )
         run_pair(
             "eSIM unknown client certificate",
