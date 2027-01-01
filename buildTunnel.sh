@@ -61,9 +61,9 @@ fetch_sources() {
 build_bee2evp() {
   cd "${BEE2EVP_SRC}"
   export BEE2EVP_INSTALL_DIR="${INSTALL_DIR}"
-  ./scripts/build.sh -s -b "${OPENSSL_TAG}"
+  bash ./scripts/build.sh -s -b "${OPENSSL_TAG}"
   if [ "${RUN_SELFTEST:-0}" = "1" ]; then
-    ./scripts/build.sh -t "${OPENSSL_TAG}" || true
+    bash ./scripts/build.sh -t "${OPENSSL_TAG}" || true
   fi
 }
 
