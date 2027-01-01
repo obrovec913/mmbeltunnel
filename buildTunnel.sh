@@ -47,6 +47,8 @@ install_prereq() {
 }
 
 fetch_sources() {
+  as_root mkdir -p "${INSTALL_DIR}"
+  as_root chown "$(id -u):$(id -g)" "${INSTALL_DIR}"
   if [ ! -d "${BEE2EVP_SRC}/.git" ]; then
     as_root mkdir -p "${SRC_DIR}"
     as_root chown "$(id -u):$(id -g)" "${SRC_DIR}"

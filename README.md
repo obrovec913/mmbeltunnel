@@ -86,6 +86,14 @@ TLS 1.3:
 и движок bee2evp в `/opt/mmbeltunnel`, затем компилирует туннель и собирает
 `.deb`-пакет (`build00.sh`).
 
+### CI (GitHub Actions)
+
+Workflow `.github/workflows/ci.yml` запускается при `push` и `pull_request`:
+на `ubuntu-24.04` собирает BTLS/bee2evp и `mmbeltunnel` через
+`./buildTunnel.sh`, затем запускает `tests/esim_test.py` (34 сценария —
+mTLS/5FA, PSK, legacy `auth = "cert"`, mux, admin-метрики и валидация
+конфигурации).
+
 Переменные окружения: `INSTALL_DIR`, `SRC_DIR`, `OPENSSL_TAG`
 (по умолчанию `openssl-3.3.1`), `RUN_SELFTEST=1`, `PRODUCT_VERSION`
 (по умолчанию `3.0`).

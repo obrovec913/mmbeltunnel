@@ -114,6 +114,10 @@ def main():
     env["PATH"] = (os.path.dirname(engine) + os.pathsep +
                    os.path.dirname(openssl) + os.pathsep +
                    env.get("PATH", ""))
+    if os.name != "nt":
+        lib_dir = os.path.dirname(engine)
+        old_ld = env.get("LD_LIBRARY_PATH", "")
+        env["LD_LIBRARY_PATH"] = lib_dir + (os.pathsep + old_ld if old_ld else "")
     env.pop("OPENSSL_MODULES", None)
 
     def run(*cmd):

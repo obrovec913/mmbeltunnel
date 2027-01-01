@@ -1,0 +1,34 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux-esim-tests:
+    name: Linux build + eSIM/5FA tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake dpkg git libconfig-dev patch perl python3
+
+      - name: Build BTLS/bee2evp and mmbeltunnel
+        run: bash ./buildTunnel.sh
+
+      - name: Run eSIM/5FA end-to-end tests
+        run: |
+          python3 tests/esim_test.py \
+            --exe ./mmbeltunnel \
+            --openssl /opt/mmbeltunnel/bin/openssl \
+            --engine /opt/mmbeltunnel/lib/libbee2evp.so
