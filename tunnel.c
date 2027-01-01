@@ -1890,7 +1890,7 @@ static socket_t connect_to(const char *host, int port, int timeout_ms)
         if (rc == 0)
             break;
 
-        if (!would_block())
+        if (!would_block() && sock_errno() != SOCK_EINPROGRESS)
         {
             sock_close(fd);
             fd = SOCK_INVALID;
